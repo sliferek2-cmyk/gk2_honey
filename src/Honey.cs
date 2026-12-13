@@ -255,7 +255,7 @@ namespace GK2.Honey
                     Report("Zapas miodu i wosku nie wymaga uzupelnienia.");
                     return null;
                 }
-                QueueHives(zone, z.WorldId);
+                QueueHives(zone, z);
             }
 
             string reason = "Brak gotowego ula w strefie winnicy.";
@@ -289,14 +289,14 @@ namespace GK2.Honey
         }
 
         /// <summary>Build a single bounded batch; subsequent workers reuse this queue.</summary>
-        void QueueHives(WorldZoneData zone, string scene)
+        void QueueHives(WorldZoneData zone, ZombieWgoData worker)
         {
             var seen = new HashSet<WgoData>();
             foreach (var id in ids) {
                 var entries = world.GetWgoDataList(id);
                 if (entries == null) continue;
                 foreach (var w in entries)
-                    if (w != null && w.WorldId == scene && ReferenceEquals(w.WorldZoneData, zone)
+                    if (w != null && w.WorldId == worker.WorldId && ReferenceEquals(w.WorldZoneData, zone)
                         && seen.Add(w)) pending.Enqueue(w);
             }
         }
