@@ -48,7 +48,7 @@ function Assert-Compatible([string]$assembly) {
     if ($hash -ne $expected) { throw 'Niezgodna wersja DLL. Przerwano bez zmiany plikow gry.' }
 }
 try {
-    Set-Content -LiteralPath $log -Value 'GK2 Honey 0.1.0 alpha - instalator lokalny UTF-8' -Encoding UTF8
+    Set-Content -LiteralPath $log -Value 'GK2 Honey 0.1.1 alpha - instalator lokalny UTF-8' -Encoding UTF8
     Say 'Kompilacja lokalna. Bez pobierania zaleznosci, bez podmiany plikow gry.'
     if (![string]::IsNullOrWhiteSpace($GamePath)) {
         $game = Find-Game $GamePath
@@ -74,7 +74,7 @@ try {
         Say 'Wykryto poprzedni DLL GK2 Honey. Aktualizacja po poprawnej kompilacji.'
     }
     if (!(Test-Path -LiteralPath (Join-Path $core 'BepInEx.dll') -PathType Leaf)) { throw 'Brak BepInEx 5. Zainstaluj loader i uruchom gre raz przed instalacja.' }
-    $sources = @((Join-Path $here 'src\Honey.cs'), (Join-Path $here 'src\Harvest.cs'))
+    $sources = @((Join-Path $here 'src\Honey.cs'), (Join-Path $here 'src\Harvest.cs'), (Join-Path $here 'src\DemandCycle.cs'))
     foreach ($source in $sources) {
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw ('Brak kodu zrodlowego: ' + $source) }
     }

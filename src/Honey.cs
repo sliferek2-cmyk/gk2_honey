@@ -10,11 +10,12 @@ using State = ZombieWgoData.ZombieGardenerState;
 
 namespace GK2.Honey
 {
-    [BepInPlugin("pl.gk2.honey", "GK2 Honey", "0.1.0")]
+    [BepInPlugin("pl.gk2.honey", "GK2 Honey", "0.1.1")]
     public sealed class Plugin : BaseUnityPlugin
     {
         const string ExpectedSha = "7f8170ceee77ca3750aae1532a989f696742ecccb16491090dffb3f52099dfa4";
         ConfigEntry<bool> enabledMod, diagnostics;
+        ConfigEntry<int> scanMinutes, startPercent, honeyTarget, waxTarget;
         Harmony patches;
         static Plugin owner;
         Scheduler scheduler;
@@ -24,6 +25,10 @@ namespace GK2.Honey
         {
             enabledMod = Config.Bind("Honey", "Enabled", true, "Ogrodnik zbiera miód i wosk w winnicy.");
             diagnostics = Config.Bind("Honey", "Diagnostics", false, "Zapisuj decyzje ogrodnika w LogOutput.log.");
+            scanMinutes = Config.Bind("Honey", "ScanMinutes", 9, "Minuty aktywnej rozgrywki pomiedzy sprawdzeniami zapotrzebowania i uli (8-10 domyslnie 9).");
+            startPercent = Config.Bind("Honey", "StartPercent", 50, "Rozpocznij cykl ponizej tego procentu docelowego zapasu (1-100).");
+            honeyTarget = Config.Bind("Honey", "HoneyTarget", 100, "Docelowy lokalny zapas miodu, gdy F6 nie ma limitu tego produktu; 0 zatrzymuje zbior.");
+            waxTarget = Config.Bind("Honey", "WaxTarget", 100, "Docelowy lokalny zapas wosku, gdy F6 nie ma limitu tego produktu; 0 zatrzymuje zbior.");
             try {
                 string dll = Path.Combine(Path.Combine(Application.dataPath, "Managed"), "Assembly-CSharp.dll");
                 using (var hash = SHA256.Create())
@@ -31,7 +36,7 @@ namespace GK2.Honey
                     if (BitConverter.ToString(hash.ComputeHash(file)).Replace("-", "").ToLowerInvariant() != ExpectedSha)
                         throw new InvalidOperationException("Niezgodna wersja Assembly-CSharp.dll.");
                 StartHooks();
-                Logger.LogInfo("GK2 Honey 0.1.0 • zbiór z uli w winnicy, tryb jednoosobowy.");
+                Logger.LogInfo("GK2 Honey 0.1.1 • zbiór z uli w winnicy, tryb jednoosobowy.");
             } catch (Exception ex) {
                 OnDestroy();
                 Logger.LogError("GK2 Honey wyłączony. " + ex);
@@ -40,7 +45,11 @@ namespace GK2.Honey
 
         internal void StartHooks()
         {
-            scheduler = new Scheduler(s => { if (diagnostics.Value) Logger.LogInfo(s); });
+            scheduler = new Scheduler(s => { if (diagnostics.Value) Logger.LogInfo(s); },
+                () => scanMinutes == null ? 9 : Math.Max(1, Math.Min(60, scanMinutes.Value)),
+                () => startPercent == null ? 50 : startPercent.Value,
+                () => honeyTarget == null ? 100 : Math.Max(0, honeyTarget.Value),
+                () => waxTarget == null ? 100 : Math.Max(0, waxTarget.Value));
             patches = new Harmony("pl.gk2.honey");
             patches.PatchAll(typeof(Hooks));
             owner = this;
@@ -55,10 +64,14 @@ namespace GK2.Honey
 
         void Update()
         {
-            if (owner != this || !scheduler.HasTrip || Time.realtimeSinceStartup < nextPoll) return;
-            nextPoll = Time.realtimeSinceStartup + 0.5f;
-            try { scheduler.Poll(enabledMod.Value); }
-            catch (Exception ex) { Warn(ex); }
+            if (owner != this) return;
+            try {
+                // A shared, allocation-free clock; no inventory or hive query per frame.
+                if (enabledMod.Value) scheduler.Advance(Time.deltaTime);
+                if (!scheduler.HasTrip || Time.realtimeSinceStartup < nextPoll) return;
+                nextPoll = Time.realtimeSinceStartup + 0.5f;
+                scheduler.Poll(enabledMod.Value);
+            } catch (Exception ex) { Warn(ex); }
         }
 
         void OnDestroy()
@@ -128,13 +141,14 @@ namespace GK2.Honey
     internal sealed class Scheduler
     {
         readonly Action<string> log;
-        readonly Dictionary<ZombieWgoData,float> nextScan = new Dictionary<ZombieWgoData,float>();
+        readonly DemandCycle cycle = new DemandCycle();
+        readonly Queue<WgoData> pending = new Queue<WgoData>();
+        readonly Func<int> minutes, percent, honeyTarget, waxTarget;
         readonly List<string> ids = new List<string>();
         StockLimits limits;
         WorldData world;
         Trip trip;
         string lastMessage;
-        int cursor;
 
         sealed class Trip
         {
@@ -148,7 +162,24 @@ namespace GK2.Honey
             internal bool Assigned { get { return Order.ExecutorUniqueId == Worker.UniqueId; } }
         }
 
-        internal Scheduler(Action<string> log) { this.log = log; }
+        /// <summary>Creates one demand timer for the entire world, not one per worker.</summary>
+        internal Scheduler(Action<string> log, Func<int> minutes = null, Func<int> percent = null,
+            Func<int> honeyTarget = null, Func<int> waxTarget = null)
+        {
+            this.log = log;
+            this.minutes = minutes ?? (() => 9);
+            this.percent = percent ?? (() => 50);
+            this.honeyTarget = honeyTarget ?? (() => 100);
+            this.waxTarget = waxTarget ?? (() => 100);
+        }
+
+        /// <summary>Advance only while the current single-player world is unpaused.</summary>
+        internal void Advance(float elapsed)
+        {
+            if (!Solo() || MainGame.IsGamePaused || MainGame.WorldData == null) return;
+            if (!ReferenceEquals(world, MainGame.WorldData)) Reset(MainGame.WorldData);
+            cycle.Advance(elapsed);
+        }
         internal bool HasTrip { get { return trip != null; } }
         internal bool IsWorker(ZombieWgoData z) { return trip != null && ReferenceEquals(trip.Worker, z); }
         internal bool IsHive(WgoData hive) { return trip != null && ReferenceEquals(trip.Hive, hive); }
@@ -170,8 +201,8 @@ namespace GK2.Honey
         {
             world = current;
             ids.Clear();
-            nextScan.Clear();
-            cursor = 0;
+            pending.Clear();
+            cycle.Reset();
             trip = null;
             limits = null;
             lastMessage = null;
@@ -202,31 +233,34 @@ namespace GK2.Honey
                 || !Solo() || MainGame.IsGamePaused || MainGame.WorldData == null) return null;
             if (!ReferenceEquals(world, MainGame.WorldData)) Reset(MainGame.WorldData);
             if (trip != null) return null;
-            float now = Time.realtimeSinceStartup, next;
-            if (nextScan.TryGetValue(z, out next) && now < next) return null;
-            nextScan[z] = now + 4f;
-            if (z.GardenerRefusesGatherOrders || !FreeHands(z) || !Registered(z))
-                return null;
+            // No expensive checks until a scheduled scan or an already queued hive.
+            if (pending.Count == 0 && !cycle.Due) return null;
+            if (z.GardenerRefusesGatherOrders || !FreeHands(z) || !Registered(z)
+                || z.Hand == null || z.Hand.IsEmpty || z.Hand.Definition == null
+                || z.Hand.Definition.type != ItemType.Shovel) return null;
+            float now = Time.realtimeSinceStartup;
 
             if (limits == null) {
                 if (GameBalance.Me == null || GameBalance.Me.wgoDefs == null || GameBalance.Me.wgoDefs.Count == 0) return null;
                 ids.Clear();
                 foreach (var def in GameBalance.Me.wgoDefs)
                     if (Harvest.Candidate(def)) ids.Add(def.id);
-                limits = new StockLimits();
+                limits = new StockLimits(honeyTarget, waxTarget);
                 Report("Rozpoznane typy uli → " + String.Join(", ", ids.ToArray()));
             }
 
-            var candidates = new List<WgoData>();
-            foreach (var id in ids)
-                foreach (var w in world.GetWgoDataList(id))
-                    if (w != null && w.WorldId == z.WorldId && ReferenceEquals(w.WorldZoneData, zone))
-                        candidates.Add(w);
+            if (pending.Count == 0) {
+                cycle.Begin(minutes() * 60f);
+                if (!limits.NeedsHarvest(zone, percent())) {
+                    Report("Zapas miodu i wosku nie wymaga uzupelnienia.");
+                    return null;
+                }
+                QueueHives(zone, z.WorldId);
+            }
 
             string reason = "Brak gotowego ula w strefie winnicy.";
-            for (int i = 0; i < candidates.Count; i++) {
-                int index = (cursor + i) % candidates.Count;
-                WgoData w = candidates[index];
+            while (pending.Count > 0) {
+                WgoData w = pending.Dequeue();
                 var job = new Trip { Worker = z, Zone = zone, Hive = w, Started = now };
                 if (!Available(job)) continue;
                 reason = Harvest.Check(z, w, zone, limits);
@@ -236,7 +270,6 @@ namespace GK2.Honey
                     reason = "Gra lub inny mod wstrzymał zbiór.";
                     continue;
                 }
-                cursor = index + 1;
                 trip = job;
                 try {
                     zone.PlaceNewOrder(job.Order);
@@ -253,6 +286,19 @@ namespace GK2.Honey
             }
             Report(reason);
             return null;
+        }
+
+        /// <summary>Build a single bounded batch; subsequent workers reuse this queue.</summary>
+        void QueueHives(WorldZoneData zone, string scene)
+        {
+            var seen = new HashSet<WgoData>();
+            foreach (var id in ids) {
+                var entries = world.GetWgoDataList(id);
+                if (entries == null) continue;
+                foreach (var w in entries)
+                    if (w != null && w.WorldId == scene && ReferenceEquals(w.WorldZoneData, zone)
+                        && seen.Add(w)) pending.Enqueue(w);
+            }
         }
 
         bool Available(Trip job)

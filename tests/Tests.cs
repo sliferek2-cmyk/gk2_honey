@@ -23,6 +23,9 @@ class Tests
     static OrderBase Ask(ZombieWgoData worker)
     {
         Time.realtimeSinceStartup += 5;
+        Time.deltaTime = 540;
+        Invoke("Update");
+        Time.deltaTime = 0;
         return zone.GetOrderForGardener(worker, null, null);
     }
     static void Skip(string why)
@@ -40,6 +43,16 @@ class Tests
     static void Poll() { Time.realtimeSinceStartup++; Invoke("Update"); }
     static void Main()
     {
+        // Unit tests of the exact threshold and one shared active-play timer.
+        var cycle = new DemandCycle();
+        Check(cycle.Due, "first scan");
+        cycle.Begin(540); cycle.Advance(539); Check(!cycle.Due,"wait until interval");
+        cycle.Advance(0); cycle.Advance(Single.NaN); Check(!cycle.Due,"invalid or paused elapsed ignored");
+        cycle.Advance(1); Check(cycle.Due,"interval elapsed");
+        cycle.Begin(540); cycle.Reset(); Check(cycle.Due,"new world reset");
+        Check(DemandCycle.Below(49,100,50) && !DemandCycle.Below(50,100,50),"strict half");
+        Check(!DemandCycle.Below(0,0,50) && !DemandCycle.Below(100,100,50),"stop and full");
+        Check(DemandCycle.Below(1,3,50) && !DemandCycle.Below(2,3,50),"odd cap");
         var def = new WGODef {id="ready_beehive", replaceToWgoOnDie=new LazyExpression()};
         def.deathChanceItems.chanceOutputItems.Add(new ChanceOutputItem {id="honey", maxValue=new LazyExpression{Value=6}});
         var group = new Group();
@@ -97,7 +110,27 @@ class Tests
         f6.Wax=1; Skip("wax cap"); f6.Wax=2;
         f6.Readable=false; Skip("unavailable stock"); f6.Readable=true;
 #endif
+        // One clock for both workers; no scan at exactly half or until the timer expires.
+        var bin=new WgoData{Definition=new WGODef{id="chest"},WorldZoneData=zone};
+        bin.Inventory.Data.Inventory.Add(new Item{id="honey",Count=50});
+        bin.Inventory.Data.Inventory.Add(new Item{id="beeswax",Count=50});
+        zone.MultiInventoryWgoDatas.Add(bin);
+#if STOCK
+        f6.HoneyStock=50; f6.WaxStock=50;
+#endif
+        Skip("both products at threshold");
+        bin.Inventory.Data.Inventory[0].Count=49;
+#if STOCK
+        f6.HoneyStock=49;
+#endif
+        Check(zone.GetOrderForGardener(second,null,null)==null,"second gardener cannot bypass timer");
+        MainGame.IsGamePaused=true; Time.deltaTime=540; Invoke("Update"); MainGame.IsGamePaused=false; Time.deltaTime=0;
+        Check(zone.GetOrderForGardener(second,null,null)==null,"pause does not advance timer");
         Assign(); Check(Ask(second)==null && zone.Orders.Count==1,"two gardeners");
+        zone.MultiInventoryWgoDatas.Clear();
+#if STOCK
+        f6.HoneyStock=0; f6.WaxStock=0;
+#endif
         zone.Room=false; z.Arrive(); Check(zone.Orders.Count==0 && z.Arrivals==0,"full on arrival");
         zone.Room=true; z.GardenerState=State.OnStation;
         Assign(); MainGame.WorldData.Targets.Clear(); z.Arrive();

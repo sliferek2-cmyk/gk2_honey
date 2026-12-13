@@ -5,7 +5,7 @@ using System.Linq;
 
 namespace UnityEngine {
     public static class Application { public static string dataPath; }
-    public static class Time { public static float realtimeSinceStartup; }
+    public static class Time { public static float realtimeSinceStartup, deltaTime; }
 }
 namespace BepInEx.Configuration {
     public class ConfigEntry<T> { public T Value; }
@@ -70,6 +70,7 @@ public class GatherOrder : OrderBase {
 }
 public class WorldZoneData {
     public string id = "vineyard";
+    public List<WgoData> MultiInventoryWgoDatas = new List<WgoData>();
     public List<OrderBase> Orders = new List<OrderBase>();
     public OrderBase Ordinary;
     public bool Room = true, Suspended, ThrowAfterAdding;
@@ -178,6 +179,11 @@ namespace GK2.GlobalStockManager {
         internal static Plugin Me = new Plugin();
         internal bool Active { get; set; }
         public int Honey = 10, Wax = 10;
+        public long HoneyStock, WaxStock;
+        internal readonly Dictionary<string,int> Limits = new Dictionary<string,int>{{"honey",100},{"beeswax",100}};
+        internal string GroupKey(string id) { return null; }
+        internal bool IsMeasured(string id) { return Readable && Limits.ContainsKey(id); }
+        internal long Amount(string id) { return id == "honey" ? HoneyStock : WaxStock; }
         public bool Readable = true;
         internal bool Scan(bool force) { return Readable; }
         internal bool WouldBlock(Dictionary<string,long> forecast, bool thresholdOnly) {

@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 
@@ -90,7 +91,7 @@ namespace GK2.Honey
             if (!z.GardenerCargo.CanAddItemsToInventory(items)) return "Brak miejsca w bagażu.";
             if (!new MultiInventory(zone, null, false).CanAddItems(items))
                 return "Brak miejsca we wspólnych skrzyniach winnicy.";
-            if (limits.Blocks(forecast)) return "Zbiór wstrzymany przez limity F6.";
+            if (limits.Blocks(zone, forecast)) return "Zbiór wstrzymany przez limity F6.";
             return null;
         }
     }
@@ -101,13 +102,17 @@ namespace GK2.Honey
     {
         const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic |
             BindingFlags.Static | BindingFlags.Instance;
+        static readonly string[] Products = { "honey", "beeswax" };
         readonly Type type;
-        readonly FieldInfo me;
+        readonly FieldInfo me, caps;
         readonly PropertyInfo active;
-        readonly MethodInfo scan, wouldBlock;
+        readonly MethodInfo scan, wouldBlock, measured, amount, groupKey;
+        readonly Func<int> honeyTarget, waxTarget;
 
-        internal StockLimits()
+        /// <summary>Bind the optional F6 adapter once; standalone targets remain local.</summary>
+        internal StockLimits(Func<int> honeyTarget, Func<int> waxTarget)
         {
+            this.honeyTarget = honeyTarget; this.waxTarget = waxTarget;
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies()) {
                 type = assembly.GetType("GK2.GlobalStockManager.Plugin", false);
                 if (type != null) break;
@@ -115,20 +120,118 @@ namespace GK2.Honey
             if (type == null) return;
             me = type.GetField("Me", Flags);
             active = type.GetProperty("Active", Flags);
+            caps = type.GetField("Limits", Flags);
             scan = type.GetMethod("Scan", Flags, null, new [] {typeof(bool)}, null);
             wouldBlock = type.GetMethod("WouldBlock", Flags, null,
                 new [] {typeof(Dictionary<string,long>), typeof(bool)}, null);
+            measured = type.GetMethod("IsMeasured", Flags, null, new [] {typeof(string)}, null);
+            amount = type.GetMethod("Amount", Flags, null, new [] {typeof(string)}, null);
+            groupKey = type.GetMethod("GroupKey", Flags, null, new [] {typeof(string)}, null);
         }
 
-        internal bool Blocks(Dictionary<string,long> forecast)
+        /// <summary>Get active F6, failing closed for an incompatible installed API.</summary>
+        object ActiveStock()
         {
-            if (type == null) return false;
-            if (me == null || active == null || scan == null || wouldBlock == null)
+            if (type == null) return null;
+            if (me == null || active == null || scan == null || wouldBlock == null ||
+                caps == null || measured == null || amount == null || groupKey == null)
                 throw new InvalidOperationException("Nieznana wersja API F6.");
             object instance = me.GetValue(null);
-            if (instance == null || !(bool)active.GetValue(instance, null)) return false;
-            return !(bool)scan.Invoke(instance, new object[] {false})
-                || (bool)wouldBlock.Invoke(instance, new object[] {forecast, false});
+            return instance != null && (bool)active.GetValue(instance, null) ? instance : null;
+        }
+
+        /// <summary>Resolve the exact F6 cap or its group; no cap means use the local target.</summary>
+        bool TryCap(object instance, string id, out string key, out int limit)
+        {
+            key = id; limit = 0;
+            if (instance == null) return false;
+            IDictionary values = caps.GetValue(instance) as IDictionary;
+            if (values == null) throw new InvalidOperationException("Brak limitow F6.");
+            if (!values.Contains(key)) key = groupKey.Invoke(instance, new object[]{id}) as string;
+            if (key == null || !values.Contains(key)) return false;
+            if (!(values[key] is int) || (int)values[key] < 0)
+                throw new InvalidOperationException("Niepoprawny limit F6.");
+            limit = (int)values[key];
+            return true;
+        }
+
+        /// <summary>Read the native shared vineyard inventory once, deduplicating linked roots.</summary>
+        static Dictionary<string,long> LocalStock(WorldZoneData zone)
+        {
+            var result = new Dictionary<string,long>(StringComparer.Ordinal);
+            Type t = zone.GetType();
+            PropertyInfo property = t.GetProperty("MultiInventoryWgoDatas", Flags);
+            FieldInfo field = t.GetField("MultiInventoryWgoDatas", Flags);
+            object raw = property != null ? property.GetValue(zone, null) : field != null ? field.GetValue(zone) : null;
+            IEnumerable stores = raw as IEnumerable;
+            if (stores == null) throw new InvalidOperationException("Brak wiarygodnego magazynu winnicy.");
+            var roots = new List<Item>();
+            foreach (object entry in stores) {
+                WgoData wgo = entry as WgoData;
+                if (wgo == null || wgo is ZombieWgoData || wgo.Inventory == null) continue;
+                Item root = wgo.Inventory.Data;
+                if (root == null || roots.Exists(r => ReferenceEquals(r, root))) continue;
+                roots.Add(root);
+                if (root.Inventory == null) continue;
+                foreach (var item in root.Inventory) {
+                    if (item == null || item.IsEmpty || (item.id != "honey" && item.id != "beeswax")) continue;
+                    long old; result.TryGetValue(item.id, out old);
+                    result[item.id] = old + Math.Max(0, item.Count);
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Return the configured standalone target for the selected product.</summary>
+        int LocalTarget(string id) { return Math.Max(0, id == "honey" ? honeyTarget() : waxTarget()); }
+
+        /// <summary>Read the local amount lazily once per decision, never per inventory alias.</summary>
+        static long LocalAmount(WorldZoneData zone, string id, ref Dictionary<string,long> local)
+        {
+            if (local == null) local = LocalStock(zone);
+            long n; return local.TryGetValue(id, out n) ? n : 0L;
+        }
+
+        /// <summary>Check both products against their configured start threshold once per cycle.</summary>
+        internal bool NeedsHarvest(WorldZoneData zone, int percent)
+        {
+            object instance = ActiveStock();
+            bool scanned = false, demand = false;
+            Dictionary<string,long> local = null;
+            foreach (string id in Products) {
+                string key; int limit;
+                long current;
+                if (TryCap(instance, id, out key, out limit)) {
+                    if (!scanned) {
+                        if (!(bool)scan.Invoke(instance, new object[]{false})) return false;
+                        scanned = true;
+                    }
+                    if (!(bool)measured.Invoke(instance, new object[]{key})) return false;
+                    current = (long)amount.Invoke(instance, new object[]{key});
+                } else {
+                    limit = LocalTarget(id);
+                    current = LocalAmount(zone, id, ref local);
+                }
+                if (DemandCycle.Below(current, limit, percent)) demand = true;
+            }
+            return demand;
+        }
+
+        /// <summary>Revalidate hard caps immediately before a real gathering action.</summary>
+        internal bool Blocks(WorldZoneData zone, Dictionary<string,long> forecast)
+        {
+            object instance = ActiveStock();
+            if (instance != null && (!(bool)scan.Invoke(instance, new object[]{false})
+                || (bool)wouldBlock.Invoke(instance, new object[]{forecast, false}))) return true;
+            Dictionary<string,long> local = null;
+            foreach (string id in Products) {
+                long n;
+                if (!forecast.TryGetValue(id, out n) || n <= 0) continue;
+                string key; int cap;
+                if (TryCap(instance, id, out key, out cap)) continue; // F6 already enforced exact/group caps
+                if (LocalAmount(zone, id, ref local) + n > LocalTarget(id)) return true;
+            }
+            return false;
         }
     }
 }
